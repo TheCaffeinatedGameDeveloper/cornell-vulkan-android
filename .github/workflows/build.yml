@@ -2,7 +2,7 @@ name: Build Pure Vulkan 1.1 APK
 
 on:
   push:
-    branches: [ main ]
+    branches: [ main, master ]
   workflow_dispatch:
 
 jobs:
@@ -22,31 +22,36 @@ jobs:
         run: |
           SDK_BIN="${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"
           yes | "$SDK_BIN" --licenses >/dev/null || true
-          "$SDK_BIN" "platforms;android-35" "build-tools;35.0.0" "cmake;3.22.1" "ndk;27.2.12479018"
+          "$SDK_BIN" "platforms;android-35" "build-tools;35.0.0" "cmake;3.22.1" "ndk;27.0.12077973"
 
       - name: Install Vulkan SDK tools (glslangValidator & spirv-val)
         run: |
           sudo apt-get update
-          sudo apt-get install -y glslang-tools spirv-tools cmake g++
+          sudo apt-get install -y glslang-tools spirv-tools g++
 
       - name: Compile, Optimize & Validate Vulkan 1.1 SPIR-V Shaders
         run: |
           mkdir -p app/src/main/assets/shaders
-          for shader in app/src/main/cpp/shaders/*.comp app/src/main/cpp/shaders/*.vert app/src/main/cpp/shaders/*.frag; do
-            [ -e "$shader" ] || continue
-            base=$(basename "$shader")
-            echo "Compiling $base -> SPIR-V 1.1..."
-            glslangValidator -V --target-env vulkan1.1 "$shader" -o "app/src/main/assets/shaders/${base}.spv"
-            spirv-val --target-env vulkan1.1 "app/src/main/assets/shaders/${base}.spv"
+          for shader in app/src/main/shaders/*.comp; do
+            name=$(basename "$shader" .comp)
+            echo "=== Compiling $name.comp -> ${name}.spv ==="
+            glslangValidator -V --target-env vulkan1.1 -Iapp/src/main/shaders "$shader" -o "app/src/main/assets/shaders/${name}.raw.spv"
+            spirv-opt -O --strip-debug "app/src/main/assets/shaders/${name}.raw.spv" -o "app/src/main/assets/shaders/${name}.spv"
+            rm -f "app/src/main/assets/shaders/${name}.raw.spv"
+            spirv-val --target-env vulkan1.1 "app/src/main/assets/shaders/${name}.spv"
+            ls -lh "app/src/main/assets/shaders/${name}.spv"
           done
 
-      - name: Build & Run Host C++ Spectral & Optics Verification Tests
+      - name: Run Host C++20 std430 & SBVH Unit Tests
         run: |
-          if [ -d "host_test" ]; then
-            cmake -S host_test -B host_test/build
-            cmake --build host_test/build -j$(nproc)
-            ctest --test-dir host_test/build --output-on-failure
-          fi
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -DHOST_TEST \
+            -Iapp/src/main/cpp \
+            app/src/main/cpp/tests/host_test.cpp \
+            app/src/main/cpp/sbvh_builder.cpp \
+            app/src/main/cpp/scene_io.cpp \
+            app/src/main/cpp/logger.cpp \
+            -lpthread -o host_test
+          ./host_test
 
       - name: Setup Gradle Wrapper & Build APKs
         run: |
@@ -56,7 +61,7 @@ jobs:
           chmod +x gradlew
           ./gradlew assembleDebug assembleRelease --no-daemon
 
-      - name: Sign Release APK with Debug Keystore (for direct Android install)
+      - name: Sign Release APK with Debug Keystore
         run: |
           APKSIGNER="${ANDROID_HOME}/build-tools/35.0.0/apksigner"
           KEYSTORE="$HOME/.android/debug.keystore"
