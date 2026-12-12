@@ -503,7 +503,7 @@ bool VulkanEngine::createOrResizeBuffers(int res) {
     VkWriteDescriptorSet writes[15]{};
     for (uint32_t i = 0; i < 15; ++i) {
         dbis[i] = {bufs[i], 0, VK_WHOLE_SIZE};
-        writes[i] = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_WRITE, nullptr, mDescSet, i, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &dbis[i], nullptr};
+        writes[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mDescSet, i, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &dbis[i], nullptr};
     }
     vkUpdateDescriptorSets(mDevice, 15, writes, 0, nullptr);
 
