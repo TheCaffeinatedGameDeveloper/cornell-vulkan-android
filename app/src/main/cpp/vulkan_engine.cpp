@@ -149,16 +149,28 @@ bool VulkanEngine::createDeviceAndQueue() {
     vkEnumeratePhysicalDevices(mInstance, &devCount, devs.data());
     mPhysDevice = devs[0];
 
-    VkPhysicalDeviceSubgroupProperties subProps{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
+        VkPhysicalDeviceSubgroupProperties subProps{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
     VkPhysicalDeviceProperties2 props2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
     props2.pNext = &subProps;
-    vkGetPhysicalDeviceProperties2(mPhysDevice, &props2);
-
+    auto fnGetProps2 = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(
+        vkGetInstanceProcAddr(mInstance, "vkGetPhysicalDeviceProperties2"));
+    if (!fnGetProps2) {
+        fnGetProps2 = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(
+            vkGetInstanceProcAddr(mInstance, "vkGetPhysicalDeviceProperties2KHR"));
+    }
+    if (fnGetProps2) {
+        fnGetProps2(mPhysDevice, &props2);
+        mSubgroupSize = subProps.subgroupSize;
+        mHasSubgroupArithmetic = (subProps.supportedOperations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0;
+        mHasSubgroupShuffle = (subProps.supportedOperations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) != 0;
+    } else {
+        vkGetPhysicalDeviceProperties(mPhysDevice, &props2.properties);
+        mSubgroupSize = 0;
+        mHasSubgroupArithmetic = false;
+        mHasSubgroupShuffle = false;
+    }
     mTimestampPeriodNs = props2.properties.limits.timestampPeriod;
-    mSubgroupSize = subProps.subgroupSize;
-    mHasSubgroupArithmetic = (subProps.supportedOperations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0;
-    mHasSubgroupShuffle = (subProps.supportedOperations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) != 0;
-
+    
     std::ostringstream bootLog;
     bootLog << "GPU: " << props2.properties.deviceName
             << " | API: " << VK_VERSION_MAJOR(props2.properties.apiVersion) << "."
