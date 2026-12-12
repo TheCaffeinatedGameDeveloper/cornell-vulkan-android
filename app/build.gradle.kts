@@ -86,7 +86,7 @@ val compileVulkanShaders by tasks.registering {
         if (glslang.exists()) {
             shaderDir.listFiles { f -> f.extension == "comp" }?.forEach { src ->
                 val outSpv = File(outDir, "${src.nameWithoutExtension}.spv")
-                exec {
+                providers.exec {
                     commandLine(
                         glslang.absolutePath,
                         "-V", "--target-env", "vulkan1.1",
@@ -94,7 +94,7 @@ val compileVulkanShaders by tasks.registering {
                         src.absolutePath,
                         "-o", outSpv.absolutePath
                     )
-                }
+                }.result.get()
             }
         } else if (prebuilt == null || prebuilt.isEmpty()) {
             throw GradleException("glslangValidator not found at ${glslang.absolutePath} and no prebuilt .spv files present.")
