@@ -10,6 +10,12 @@ android {
     namespace = "com.cornell.vulkan"
     compileSdk = 35
 
+        sourceSets {
+        getByName("main") {
+            shaders.setSrcDirs(emptyList<String>())
+        }
+    }
+
     defaultConfig {
         applicationId = "com.cornell.vulkan"
         minSdk = 26
