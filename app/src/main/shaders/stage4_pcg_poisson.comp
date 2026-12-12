@@ -1,0 +1,144 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+shared vec2 s_df[64];
+
+vec3 readPrimal(int x, int y) {
+    x = clamp(x, 0, params.res - 1);
+    y = clamp(y, 0, params.res - 1);
+    uint b = uint(y * params.res + x) * 4u;
+    float cnt = max(uintBitsToFloat(accumI[b + 3u]), 1.0);
+    return vec3(
+        uintBitsToFloat(accumI[b + 0u]),
+        uintBitsToFloat(accumI[b + 1u]),
+        uintBitsToFloat(accumI[b + 2u])
+    ) / cnt;
+}
+
+vec3 readGradX(int x, int y) {
+    if (x < 0 || x >= params.res - 1 || y < 0 || y >= params.res) return vec3(0.0);
+    uint b = uint(y * params.res + x) * 4u;
+    float cnt = max(uintBitsToFloat(accumGx[b + 3u]), 1.0);
+    vec3 g = vec3(uintBitsToFloat(accumGx[b]), uintBitsToFloat(accumGx[b + 1u]), uintBitsToFloat(accumGx[b + 2u])) / cnt;
+    if (params.robustGradClamp != 0) g = clamp(g, vec3(-10.0), vec3(10.0));
+    return g * params.gdptGradW;
+}
+
+vec3 readGradY(int x, int y) {
+    if (x < 0 || x >= params.res || y < 0 || y >= params.res - 1) return vec3(0.0);
+    uint b = uint(y * params.res + x) * 4u;
+    float cnt = max(uintBitsToFloat(accumGy[b + 3u]), 1.0);
+    vec3 g = vec3(uintBitsToFloat(accumGy[b]), uintBitsToFloat(accumGy[b + 1u]), uintBitsToFloat(accumGy[b + 2u])) / cnt;
+    if (params.robustGradClamp != 0) g = clamp(g, vec3(-10.0), vec3(10.0));
+    return g * params.gdptGradW;
+}
+
+vec3 applyScreenedPoisson(int x, int y, uint baseOff, uint N) {
+    float alpha = max(params.gdptAlpha, 0.01);
+    uint idx = uint(y * params.res + x);
+    vec3 c = pcgVecs[baseOff + idx].rgb;
+    vec3 ax = alpha * c;
+    if (x > 0)              ax += (c - pcgVecs[baseOff + idx - 1u].rgb);
+    if (x < params.res - 1) ax += (c - pcgVecs[baseOff + idx + 1u].rgb);
+    if (y > 0)              ax += (c - pcgVecs[baseOff + idx - uint(params.res)].rgb);
+    if (y < params.res - 1) ax += (c - pcgVecs[baseOff + idx + uint(params.res)].rgb);
+    return ax;
+}
+
+float diagPrecond(int x, int y) {
+    float n = 0.0;
+    if (x > 0) n += 1.0;
+    if (x < params.res - 1) n += 1.0;
+    if (y > 0) n += 1.0;
+    if (y < params.res - 1) n += 1.0;
+    return 1.0 / (max(params.gdptAlpha, 0.01) + n);
+}
+
+void reduceTwoSumScalar(uint lid, float val, uint slotIdx) {
+    s_df[lid] = vec2(val, 0.0);
+    barrier();
+    for (uint s = 32u; s > 0u; s >>= 1u) {
+        if (lid < s) s_df[lid] = addDF(s_df[lid], s_df[lid + s]);
+        barrier();
+    }
+    if (lid == 0u) {
+        // Store into pcgVecs[5*N + slotIdx] via CAS on accumI? No, worklists[10..13] CAS float!
+        float sumVal = s_df[0].x + s_df[0].y;
+        uint wSlot = 10u + slotIdx;
+        uint expected = worklists[wSlot];
+        for (int i = 0; i < 16; ++i) {
+            uint next = floatBitsToUint(uintBitsToFloat(expected) + sumVal);
+            uint prev = atomicCompSwap(worklists[wSlot], expected, next);
+            if (prev == expected) break;
+            expected = prev;
+        }
+    }
+}
+
+void main() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    bool inBounds = (int(gid.x) < params.res && int(gid.y) < params.res);
+    int x = int(gid.x);
+    int y = int(gid.y);
+    uint N = uint(params.res * params.res);
+    uint idx = inBounds ? uint(y * params.res + x) : 0u;
+    uint lid = gl_LocalInvocationIndex;
+
+    // Buffer slices in pcgVecs: x=[0..N), r=[N..2N), z=[2N..3N), p=[3N..4N), Ap=[4N..5N)
+    uint offX = 0u, offR = N, offZ = 2u * N, offP = 3u * N, offAp = 4u * N;
+
+    if (pc.flags == 0u) {
+        // Phase 0: Initialize x = I_primal, r = b - A*x, z = M^-1 r, p = z, dot(r, z)
+        float rz = 0.0;
+        if (inBounds) {
+            vec3 I0 = readPrimal(x, y);
+            pcgVecs[offX + idx] = vec4(I0, 1.0);
+            vec3 divG = (readGradX(x, y) - readGradX(x - 1, y)) + (readGradY(x, y) - readGradY(x, y - 1));
+            vec3 b = max(params.gdptAlpha, 0.01) * I0 - divG;
+            vec3 Ax = applyScreenedPoisson(x, y, offX, N);
+            vec3 r = b - Ax;
+            vec3 z = r * diagPrecond(x, y);
+            pcgVecs[offR + idx] = vec4(r, 0.0);
+            pcgVecs[offZ + idx] = vec4(z, 0.0);
+            pcgVecs[offP + idx] = vec4(z, 0.0);
+            rz = dot(r, z);
+        }
+        reduceTwoSumScalar(lid, rz, 0u);
+    } else if (pc.flags == 1u) {
+        // Phase 1: Ap = A * p, reduce dot(p, Ap) into slot 1
+        float pAp = 0.0;
+        if (inBounds) {
+            vec3 Ap = applyScreenedPoisson(x, y, offP, N);
+            pcgVecs[offAp + idx] = vec4(Ap, 0.0);
+            pAp = dot(pcgVecs[offP + idx].rgb, Ap);
+        }
+        reduceTwoSumScalar(lid, pAp, 1u);
+    } else if (pc.flags == 2u) {
+        // Phase 2: x += alpha*p, r -= alpha*Ap, z = M^-1 r, reduce dot(r_new, z_new) into slot 2
+        float rzNew = 0.0;
+        if (inBounds) {
+            float num = uintBitsToFloat(worklists[10u]);
+            float den = uintBitsToFloat(worklists[11u]);
+            float alphaCG = (abs(den) > 1e-12) ? clamp(num / den, -10.0, 10.0) : 0.0;
+            vec3 xNew = max(vec3(0.0), pcgVecs[offX + idx].rgb + alphaCG * pcgVecs[offP + idx].rgb);
+            vec3 rNew = pcgVecs[offR + idx].rgb - alphaCG * pcgVecs[offAp + idx].rgb;
+            vec3 zNew = rNew * diagPrecond(x, y);
+            pcgVecs[offX + idx] = vec4(xNew, 1.0);
+            pcgVecs[offR + idx] = vec4(rNew, 0.0);
+            pcgVecs[offZ + idx] = vec4(zNew, 0.0);
+            rzNew = dot(rNew, zNew);
+        }
+        reduceTwoSumScalar(lid, rzNew, 2u);
+    } else if (pc.flags == 3u) {
+        // Phase 3: p = z + beta * p
+        if (inBounds) {
+            float rzOld = uintBitsToFloat(worklists[10u]);
+            float rzNew = uintBitsToFloat(worklists[12u]);
+            float betaCG = (abs(rzOld) > 1e-12) ? clamp(rzNew / rzOld, 0.0, 10.0) : 0.0;
+            pcgVecs[offP + idx] = vec4(pcgVecs[offZ + idx].rgb + betaCG * pcgVecs[offP + idx].rgb, 0.0);
+        }
+    }
+}

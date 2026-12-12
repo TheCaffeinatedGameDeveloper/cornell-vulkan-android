@@ -1,0 +1,50 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+void main() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    if (int(gid.x) >= params.res || int(gid.y) >= params.res) return;
+
+    uint pxIdx = uint(int(gid.y) * params.res + int(gid.x));
+    FBPSState st = states[pxIdx];
+    if (st.meta.z >= 0.5) return; // Non-specular only
+
+    vec4 U[4];
+    vec4 V[4];
+    unpackFBPS(st, U, V);
+
+    uint rng = (pxIdx * 9277u + pc.seedOffset * 1337u) | 1u;
+    float bGD = max(uintBitsToFloat(worklists[15]) / max(float(params.res * params.res), 1.0), 1e-3);
+    int steps = max(1, min(params.fbpsLocalSteps, 16));
+    float tauLocal = params.tauMax * 0.25;
+    float invSteps = 0.20 / float(steps);
+
+    for (int s = 0; s < steps; ++s) {
+        PathInfo p0 = tracePathFromU(gid, U, rng);
+        uvec2 pxR = uvec2(min(int(gid.x) + 1, params.res - 1), int(gid.y));
+        uvec2 pxD = uvec2(int(gid.x), min(int(gid.y) + 1, params.res - 1));
+        vec3 dx = evalHybridShiftMIS(gid, pxR, p0, U, rng);
+        vec3 dy = evalHybridShiftMIS(gid, pxD, p0, U, rng);
+        float pHatGD = length(p0.L) + params.gradBeta * (length(dx) + length(dy));
+
+        float w = invSteps;
+        splatPrimal(int(gid.x), int(gid.y), p0.L * min(w, 4.0));
+        splatGradX(int(gid.x), int(gid.y), dx * min(w, 4.0));
+        splatGradY(int(gid.x), int(gid.y), dy * min(w, 4.0));
+
+        // Tight local ballistic step + rapid velocity refreshment
+        for (int b = 0; b < 4; ++b) {
+            U[b] = reflect01(U[b] + V[b] * tauLocal);
+            if (pHatGD < st.meta.x * 0.7) V[b] = -V[b];
+        }
+        int rb = int(pcgHash(rng) & 3u);
+        V[rb] = normalize(vec4(rand01(rng) - 0.5, rand01(rng) - 0.5, rand01(rng) - 0.5, rand01(rng) - 0.5) + vec4(1e-4));
+        st.meta.x = pHatGD;
+    }
+
+    packFBPS(st, U, V);
+    states[pxIdx] = st;
+}

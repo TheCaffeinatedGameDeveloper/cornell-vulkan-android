@@ -1,0 +1,99 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+void main() {
+    uvec2 gid = uvec2(pc.tileOffsetX, pc.tileOffsetY) + gl_GlobalInvocationID.xy;
+    if (int(gid.x) >= params.res || int(gid.y) >= params.res) return;
+
+    uint pxIdx = uint(int(gid.y) * params.res + int(gid.x));
+    FBPSState st = states[pxIdx];
+    vec4 U[4];
+    vec4 V[4];
+    unpackFBPS(st, U, V);
+
+    float bGD = max(uintBitsToFloat(worklists[15]) / max(float(params.res * params.res), 1.0), 1e-3);
+    int steps = max(1, min(params.fbpsGlobalSteps, 16));
+    float invSteps = 0.45 / float(steps);
+    uint rng = (pxIdx * 747796405u + pc.seedOffset * 1337u) | 1u;
+    float totalGradE = 0.0;
+
+    for (int s = 0; s < steps; ++s) {
+        // 1. Evaluate current path & cardinal Hybrid Shift MIS gradients
+        PathInfo p0 = tracePathFromU(gid, U, rng);
+        uvec2 pxR = uvec2(min(int(gid.x) + 1, params.res - 1), int(gid.y));
+        uvec2 pxD = uvec2(int(gid.x), min(int(gid.y) + 1, params.res - 1));
+        vec3 dx = evalHybridShiftMIS(gid, pxR, p0, U, rng);
+        vec3 dy = evalHybridShiftMIS(gid, pxD, p0, U, rng);
+        float pHatGD = length(p0.L) + params.gradBeta * (length(dx) + length(dy));
+
+        // 2. Factorised per-bounce Poisson clock competition (prefix-reused finite differences on top-2 active bounces)
+        float minTau = params.tauMax;
+        int fireBounce = -1;
+        vec4 fireGrad = vec4(0.0);
+        float eps = 0.02;
+
+        for (int b = 0; b < 2; ++b) {
+            vec4 Upert[4] = U;
+            Upert[b] = reflect01(U[b] + V[b] * eps);
+            PathInfo pPert = tracePathFromU(gid, Upert, rng);
+            float pHatPert = length(pPert.L);
+            float dU = (-log(max(pHatPert, 1e-5)) - (-log(max(pHatGD, 1e-5)))) / eps;
+            float lamB = max(0.0, dU);
+            float E_b = -log(max(rand01(rng), 1e-5));
+            float tauB = E_b / max(lamB, 1e-4);
+            if (tauB < minTau) {
+                minTau = tauB;
+                fireBounce = b;
+                fireGrad = V[b] * sign(dU);
+            }
+        }
+
+        // 3. Advance ballistically by minTau and splat (I, Gx, Gy)
+        for (int b = 0; b < 4; ++b) {
+            U[b] = reflect01(U[b] + V[b] * minTau);
+        }
+        float w = (minTau / max(params.tauMax, 0.05)) * invSteps;
+        splatPrimal(int(gid.x), int(gid.y), p0.L * w);
+        splatGradX(int(gid.x), int(gid.y), dx * w);
+        splatGradY(int(gid.x), int(gid.y), dy * w);
+
+        // 4. Subspace velocity reflection ONLY on firing bounce b* + ergodic refreshment
+        if (fireBounce >= 0) {
+            float g2 = max(dot(fireGrad, fireGrad), 1e-6);
+            V[fireBounce] -= 2.0 * (dot(fireGrad, V[fireBounce]) / g2) * fireGrad;
+        }
+        if (rand01(rng) < 1.0 - exp(-params.refreshRate * minTau)) {
+            int rb = int(pcgHash(rng) & 3u);
+            V[rb] = normalize(vec4(rand01(rng) - 0.5, rand01(rng) - 0.5, rand01(rng) - 0.5, rand01(rng) - 0.5) + vec4(1e-4));
+        }
+
+        st.meta.x = pHatGD;
+        st.meta.y = luminance(p0.L);
+        st.meta.z = max(st.meta.z, p0.isSpec ? 1.0 : 0.0);
+        totalGradE += length(dx) + length(dy);
+    }
+
+    packFBPS(st, U, V);
+    states[pxIdx] = st;
+
+    // Compact worklists & update indirect dispatch args atomically
+    if (st.meta.z > 0.5) {
+        uint slot = atomicAdd(worklists[8], 1u);
+        uint maxPx = uint(params.res * params.res);
+        if (slot < maxPx) {
+            worklists[16u + slot] = pxIdx;
+            atomicMax(worklists[0], (slot + 64u) / 64u);
+        }
+    }
+    if (st.meta.y > 0.25 || totalGradE > params.rbDiscThresh) {
+        uint slot = atomicAdd(worklists[9], 1u);
+        uint maxPx = uint(params.res * params.res);
+        if (slot < maxPx) {
+            worklists[16u + maxPx + slot] = pxIdx;
+            atomicMax(worklists[4], (slot + 64u) / 64u);
+        }
+    }
+}

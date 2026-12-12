@@ -1,0 +1,206 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    uint itemIdx = gl_GlobalInvocationID.x;
+    uint totalSpec = worklists[8];
+    if (itemIdx >= totalSpec) return;
+
+    uint pxIdx = worklists[16u + itemIdx];
+    uvec2 gid = uvec2(pxIdx % uint(params.res), pxIdx / uint(params.res));
+
+    FBPSState st = states[pxIdx];
+    vec4 U[4];
+    vec4 V[4];
+    unpackFBPS(st, U, V);
+
+    uint rng = (pxIdx * 1973u + pc.seedOffset * 7919u) | 1u;
+
+    // 1. Trace primary specular hit to locate manifold vertex x1
+    vec3 ro, rd;
+    buildCameraRay(gid, r2BlueNoise(gid, 0u), params.res, ro, rd);
+    HitRecord h1 = traceSBVH(ro, rd);
+    if (!h1.hit) return;
+
+    Material m1 = mats[h1.matId];
+    Triangle tr = tris[h1.triIdx];
+    vec3 dndu = tr.n1.xyz - tr.n0.xyz;
+    vec3 dndv = tr.n2.xyz - tr.n0.xyz;
+    vec2 bary = h1.bary;
+    vec3 pCur = h1.p;
+    vec3 nCur = h1.ns;
+
+    // Target 3D point x2: sample light surface point if available, else virtual point along hemisphere sample
+    vec3 x2Target = h1.p + sampleCosineHemisphere(h1.ns, U[0].xy) * 2.0;
+    bool hasLightTarget = false;
+    if (params.lightCount > 0) {
+        float uPick = fract(U[0].x + U[0].y);
+        int chosen = 0;
+        for (int i = 0; i < params.lightCount; ++i) {
+            if (uPick <= lightCdf[i].cdf) { chosen = i; break; }
+        }
+        Triangle lt = tris[lightCdf[chosen].triIndex];
+        float su = sqrt(U[0].z);
+        vec2 lb = vec2(1.0 - su, U[0].w * su);
+        x2Target = lt.v0.xyz + lt.e1.xyz * lb.x + lt.e2.xyz * lb.y;
+        hasLightTarget = true;
+    }
+
+    bool isDielectric = (m1.optical.y > 0.5 && m1.optical.y < 1.5);
+    float ior = m1.optical.x;
+    if (isDielectric && params.spectralDispersion != 0) {
+        ior += (U[0].z - 0.5) * (0.08 / max(params.abbeNumber * 0.02, 0.2));
+    }
+
+    // 2. Levenberg-Marquardt Damped Newton-Raphson Half-Vector Manifold Walk (supports both curved & flat meshes)
+    int iters = max(1, min(params.manifoldIters, 8));
+    float invJacDet = 1.0;
+    bool converged = false;
+
+    for (int it = 0; it < iters; ++it) {
+        float wBary = 1.0 - bary.x - bary.y;
+        nCur = normalize(tr.n0.xyz * wBary + tr.n1.xyz * bary.x + tr.n2.xyz * bary.y);
+        pCur = tr.v0.xyz + tr.e1.xyz * bary.x + tr.e2.xyz * bary.y;
+
+        vec3 toCam = ro - pCur;
+        vec3 toDst = x2Target - pCur;
+        float distO = max(length(toCam), 1e-4);
+        float distI = max(length(toDst), 1e-4);
+        vec3 woCur = toCam / distO;
+        vec3 wiCur = toDst / distI;
+
+        float etaScale = 1.0;
+        if (isDielectric && dot(wiCur, nCur) < 0.0) {
+            etaScale = (dot(-woCur, nCur) < 0.0) ? ior : (1.0 / max(ior, 1.01));
+        }
+
+        vec3 hUnnorm = woCur + etaScale * wiCur;
+        float hLen = max(length(hUnnorm), 1e-5);
+        vec3 hCur = hUnnorm / hLen;
+        if (dot(hCur, nCur) < 0.0) hCur = -hCur;
+
+        vec2 C = vec2(dot(hCur - nCur, tr.e1.xyz), dot(hCur - nCur, tr.e2.xyz));
+        if (length(C) < 1e-3) {
+            converged = true;
+            break;
+        }
+
+        // Exact spatial + normal derivatives dh/d(u,v) - dn/d(u,v) so flat meshes (dndu=dndv=0) remain full-rank
+        vec3 dwo_du = -(tr.e1.xyz - woCur * dot(woCur, tr.e1.xyz)) / distO;
+        vec3 dwo_dv = -(tr.e2.xyz - woCur * dot(woCur, tr.e2.xyz)) / distO;
+        vec3 dwi_du = -(tr.e1.xyz - wiCur * dot(wiCur, tr.e1.xyz)) / distI;
+        vec3 dwi_dv = -(tr.e2.xyz - wiCur * dot(wiCur, tr.e2.xyz)) / distI;
+
+        vec3 dhU_raw = dwo_du + etaScale * dwi_du;
+        vec3 dhV_raw = dwo_dv + etaScale * dwi_dv;
+        vec3 dhdu = (dhU_raw - hCur * dot(hCur, dhU_raw)) / hLen;
+        vec3 dhdv = (dhV_raw - hCur * dot(hCur, dhV_raw)) / hLen;
+
+        vec3 dCdu = dhdu - dndu;
+        vec3 dCdv = dhdv - dndv;
+
+        // 2x2 Jacobian J = dC / d(u,v)
+        mat2 J = mat2(
+            dot(dCdu, tr.e1.xyz), dot(dCdv, tr.e1.xyz),
+            dot(dCdu, tr.e2.xyz), dot(dCdv, tr.e2.xyz)
+        );
+        mat2 JtJ = transpose(J) * J;
+        JtJ[0][0] += params.lmDamping;
+        JtJ[1][1] += params.lmDamping;
+        float det = JtJ[0][0] * JtJ[1][1] - JtJ[0][1] * JtJ[1][0];
+        if (abs(det) < 1e-9) break;
+        mat2 invJ = mat2(JtJ[1][1], -JtJ[0][1], -JtJ[1][0], JtJ[0][0]) / det;
+        vec2 stepUV = invJ * (transpose(J) * C);
+        vec2 nextBary = bary - stepUV * 0.5;
+        if (nextBary.x >= 0.0 && nextBary.y >= 0.0 && (nextBary.x + nextBary.y) <= 1.0) {
+            bary = nextBary;
+        } else {
+            // Step crossed triangle edge: re-project candidate point onto neighboring triangle of the same specular mesh
+            vec3 pCand = tr.v0.xyz + tr.e1.xyz * nextBary.x + tr.e2.xyz * nextBary.y;
+            vec3 projDir = normalize(pCand - ro);
+            HitRecord hStep = traceSBVH(ro, projDir);
+            if (hStep.hit && hStep.matId == h1.matId) {
+                tr = tris[hStep.triIdx];
+                dndu = tr.n1.xyz - tr.n0.xyz;
+                dndv = tr.n2.xyz - tr.n0.xyz;
+                bary = hStep.bary;
+                h1.ng = hStep.ng;
+            } else {
+                bary = clamp(nextBary, vec2(0.0), vec2(1.0));
+                if (bary.x + bary.y > 1.0) bary /= (bary.x + bary.y);
+            }
+        }
+        invJacDet = clamp(1.0 / max(abs(determinant(J)), 0.05), 0.1, 8.0);
+    }
+
+    float wFinal = 1.0 - bary.x - bary.y;
+    nCur = normalize(tr.n0.xyz * wFinal + tr.n1.xyz * bary.x + tr.n2.xyz * bary.y);
+    pCur = tr.v0.xyz + tr.e1.xyz * bary.x + tr.e2.xyz * bary.y;
+    vec3 rdIn = normalize(pCur - ro);
+    vec3 wiFinal = normalize(x2Target - pCur);
+
+    // 3. Steer primary specular bounce from solved manifold vertex (pCur, nCur)
+    vec3 roNext = pCur + h1.ng * 1e-3;
+    vec3 rdNext = reflect(rdIn, nCur);
+    vec3 betaSpec = vec3(1.0);
+
+    if (isDielectric) {
+        bool entering = dot(rdIn, nCur) < 0.0;
+        vec3 n = entering ? nCur : -nCur;
+        float eta = entering ? (1.0 / ior) : ior;
+        float F = fresnelDielectric(max(0.0, dot(-rdIn, n)), 1.0, ior);
+        if (U[0].x < F) {
+            rdNext = reflect(rdIn, n);
+            roNext = pCur + n * 1e-3;
+        } else {
+            vec3 refr = refract(rdIn, n, eta);
+            if (dot(refr, refr) < 1e-4) {
+                rdNext = reflect(rdIn, n);
+                roNext = pCur + n * 1e-3;
+            } else {
+                rdNext = normalize(refr);
+                roNext = pCur - n * 1e-3;
+            }
+        }
+        betaSpec = m1.albedoRough.rgb;
+    } else {
+        if (converged && hasLightTarget) {
+            rdNext = wiFinal;
+        }
+        HitRecord hSolved = h1;
+        hSolved.p = pCur;
+        hSolved.ns = nCur;
+        betaSpec = evalAlbedo(hSolved, m1);
+    }
+
+    PathInfo p0 = tracePathFromRay(roNext, rdNext, betaSpec, U, 1, rng);
+    p0.x1 = pCur;
+    p0.n1 = nCur;
+    p0.rough1 = m1.albedoRough.w;
+    p0.isSpec = true;
+
+    // Include direct NEE from solved manifold vertex when non-dielectric
+    if (!isDielectric) {
+        HitRecord hSolved = h1;
+        hSolved.p = pCur;
+        hSolved.ns = nCur;
+        p0.L = clamp(p0.L + evalDirectNEE(hSolved, -rdIn, m1, U[0].zw, fract(U[0].x + U[0].y)), vec3(0.0), vec3(500.0));
+    }
+
+    uvec2 pxR = uvec2(min(int(gid.x) + 1, params.res - 1), int(gid.y));
+    uvec2 pxD = uvec2(int(gid.x), min(int(gid.y) + 1, params.res - 1));
+    vec3 dx = evalHybridShiftMIS(gid, pxR, p0, U, rng);
+    vec3 dy = evalHybridShiftMIS(gid, pxD, p0, U, rng);
+
+    float w = 0.25 * min(invJacDet, 4.0);
+    splatPrimal(int(gid.x), int(gid.y), p0.L * min(w, 4.0));
+    splatGradX(int(gid.x), int(gid.y), dx * min(w, 4.0));
+    splatGradY(int(gid.x), int(gid.y), dy * min(w, 4.0));
+
+    U[0] = reflect01(U[0] + V[0] * 0.05);
+    packFBPS(st, U, V);
+    states[pxIdx] = st;
+}

@@ -1,0 +1,52 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+vec3 acesFilmic(vec3 x) {
+    float a = 2.51, b = 0.03, c = 2.43, d = 0.59, e = 0.14;
+    return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
+}
+
+void main() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    if (int(gid.x) >= params.res || int(gid.y) >= params.res) return;
+
+    int x = int(gid.x);
+    int y = int(gid.y);
+    uint idx = uint(y * params.res + x);
+
+    vec3 col = vec3(0.0);
+    if (params.debugView == 0 && pc.flags == 0u) {
+        col = pcgVecs[idx].rgb;
+    } else if (params.debugView == 1 || (params.debugView == 0 && pc.flags != 0u)) {
+        uint b = idx * 4u;
+        float cnt = max(uintBitsToFloat(accumI[b + 3u]), 1.0);
+        col = vec3(uintBitsToFloat(accumI[b]), uintBitsToFloat(accumI[b + 1u]), uintBitsToFloat(accumI[b + 2u])) / cnt;
+    } else if (params.debugView == 2) {
+        uint b = idx * 4u;
+        float cntX = max(uintBitsToFloat(accumGx[b + 3u]), 1.0);
+        float cntY = max(uintBitsToFloat(accumGy[b + 3u]), 1.0);
+        vec3 gx = vec3(uintBitsToFloat(accumGx[b]), uintBitsToFloat(accumGx[b + 1u]), uintBitsToFloat(accumGx[b + 2u])) / cntX;
+        vec3 gy = vec3(uintBitsToFloat(accumGy[b]), uintBitsToFloat(accumGy[b + 1u]), uintBitsToFloat(accumGy[b + 2u])) / cntY;
+        col = vec3(length(gx) + length(gy));
+    } else {
+        col = vec3(states[idx].meta.z, 0.2, 1.0 - states[idx].meta.z);
+    }
+
+    col *= exp2(params.camRot.w);
+    col = acesFilmic(max(col, vec3(0.0)));
+    col = pow(col, vec3(1.0 / 2.2));
+    uint outPx = packUnorm4x8(vec4(col, 1.0));
+
+    if (params.compareAB != 0) {
+        float u = float(x) / float(params.res);
+        if (abs(u - params.splitPos) < 0.004) {
+            outPx = packUnorm4x8(vec4(0.0, 1.0, 0.53, 1.0));
+        } else if (u < params.splitPos) {
+            outPx = prevDisplayRGBA[idx];
+        }
+    }
+    previewRGBA[idx] = outPx;
+}

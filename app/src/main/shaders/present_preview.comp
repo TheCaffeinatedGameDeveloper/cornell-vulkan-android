@@ -1,0 +1,39 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+void main() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    int halfRes = int(pc.tileSize);
+    if (int(gid.x) >= halfRes || int(gid.y) >= halfRes) return;
+
+    vec3 ro, rd;
+    buildCameraRay(gid, vec2(0.5), halfRes, ro, rd);
+    HitRecord h = traceSBVH(ro, rd);
+    vec3 col = vec3(0.02);
+    if (h.hit) {
+        Material m = mats[h.matId];
+        if (luminance(m.emitMetallic.rgb) > 0.0) {
+            col = m.emitMetallic.rgb;
+        } else {
+            col = evalDirectNEE(h, -rd, m, vec2(0.5), 0.5) + evalAlbedo(h, m) * 0.08;
+        }
+    }
+    col = col / (col + vec3(1.0));
+    col = pow(clamp(col, 0.0, 1.0), vec3(1.0 / 2.2));
+    uint packed = packUnorm4x8(vec4(col, 1.0));
+
+    // Upsample 2x2 into full PreviewRGBA buffer
+    int fullRes = params.res;
+    for (int dy = 0; dy < 2; ++dy) {
+        for (int dx = 0; dx < 2; ++dx) {
+            int fx = int(gid.x) * 2 + dx;
+            int fy = int(gid.y) * 2 + dy;
+            if (fx < fullRes && fy < fullRes) {
+                previewRGBA[fy * fullRes + fx] = packed;
+            }
+        }
+    }
+}

@@ -1,0 +1,97 @@
+name: Build Pure Vulkan 1.1 APK
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK & NDK r27
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK 35, CMake & NDK
+        run: |
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager "platforms;android-35" "build-tools;35.0.0" "cmake;3.22.1" "ndk;27.2.12479018"
+
+      - name: Compile, Optimize & Validate Vulkan 1.1 SPIR-V Shaders
+        env:
+          NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/27.2.12479018
+        run: |
+          TOOLS_DIR="$NDK_HOME/shader-tools/linux-x86_64"
+          OUT_DIR="app/src/main/assets/shaders"
+          mkdir -p "$OUT_DIR"
+          for src in app/src/main/shaders/*.comp; do
+            name=$(basename "$src" .comp)
+            echo "=== Compiling $name.comp ==="
+            "$TOOLS_DIR/glslangValidator" -V --target-env vulkan1.1 -Iapp/src/main/shaders "$src" -o "$OUT_DIR/${name}.raw.spv"
+            "$TOOLS_DIR/spirv-opt" -O --strip-debug "$OUT_DIR/${name}.raw.spv" -o "$OUT_DIR/${name}.spv"
+            rm -f "$OUT_DIR/${name}.raw.spv"
+            "$TOOLS_DIR/spirv-val" --target-env vulkan1.1 "$OUT_DIR/${name}.spv"
+            ls -lh "$OUT_DIR/${name}.spv"
+          done
+
+      - name: Run Host C++20 std430 & SBVH Unit Tests
+        run: |
+          g++ -std=c++20 -O2 -Wall -Wextra -DHOST_TEST \
+            -Iapp/src/main/cpp \
+            app/src/main/cpp/tests/host_test.cpp \
+            app/src/main/cpp/sbvh_builder.cpp \
+            app/src/main/cpp/scene_io.cpp \
+            app/src/main/cpp/logger.cpp \
+            -lpthread -o host_test
+          ./host_test
+
+      - name: Set up Gradle 8.10.2
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.10.2'
+
+      - name: Build Release & Debug APKs
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/27.2.12479018
+        run: |
+          gradle assembleDebug assembleRelease --no-daemon
+
+      - name: Sign Release APK
+        id: sign
+        run: |
+          UNSIGNED_APK="app/build/outputs/apk/release/app-release-unsigned.apk"
+          SIGNED_APK="app/build/outputs/apk/release/cornell-vulkan-v1.apk"
+          APKSIGNER="${{ env.ANDROID_HOME }}/build-tools/35.0.0/apksigner"
+          if [ -n "${{ secrets.KEYSTORE_BASE64 }}" ]; then
+            echo "${{ secrets.KEYSTORE_BASE64 }}" | base64 -d > release.jks
+            "$APKSIGNER" sign --ks release.jks \
+              --ks-key-alias "${{ secrets.KEY_ALIAS }}" \
+              --ks-pass "pass:${{ secrets.KEYSTORE_PASS }}" \
+              --key-pass "pass:${{ secrets.KEY_PASS }}" \
+              --out "$SIGNED_APK" "$UNSIGNED_APK"
+          else
+            keytool -genkey -v -keystore debug-ci.jks -storepass android \
+              -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 \
+              -validity 10000 -dname "CN=CornellVulkan,O=Android,C=US"
+            "$APKSIGNER" sign --ks debug-ci.jks --ks-key-alias androiddebugkey \
+              --ks-pass pass:android --key-pass pass:android \
+              --out "$SIGNED_APK" "$UNSIGNED_APK"
+          fi
+
+      - name: Upload APK Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: cornell-vulkan-v1-apk
+          path: |
+            app/build/outputs/apk/release/cornell-vulkan-v1.apk
+            app/build/outputs/apk/debug/app-debug.apk

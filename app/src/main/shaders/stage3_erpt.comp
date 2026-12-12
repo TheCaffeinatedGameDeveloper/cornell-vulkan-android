@@ -1,0 +1,54 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+shared vec3 s_rbL[64];
+shared float s_rbW[64];
+
+void main() {
+    uint itemIdx = gl_GlobalInvocationID.x;
+    uint totalErpt = worklists[9];
+    bool activeItem = (itemIdx < totalErpt);
+    uint maxPx = uint(params.res * params.res);
+
+    uvec2 gid = uvec2(0u);
+    vec3 erptL = vec3(0.0);
+    float erptW = 0.0;
+
+    if (activeItem) {
+        uint pxIdx = worklists[16u + maxPx + itemIdx];
+        gid = uvec2(pxIdx % uint(params.res), pxIdx / uint(params.res));
+        FBPSState st = states[pxIdx];
+        vec4 U[4];
+        vec4 V[4];
+        unpackFBPS(st, U, V);
+
+        uint rng = (pxIdx * 31337u + pc.seedOffset * 997u) | 1u;
+        int chains = max(1, min(params.erptChains, 8));
+        float ed = params.erptQuantumScale * 0.15 / float(chains);
+
+        for (int c = 0; c < chains; ++c) {
+            for (int b = 0; b < 4; ++b) U[b] = reflect01(U[b] + V[b] * 0.03);
+            PathInfo p0 = tracePathFromU(gid, U, rng);
+            erptL += p0.L * ed;
+            erptW += length(p0.L);
+        }
+    }
+
+    // Uniform-control-flow Wave64 Rao-Blackwellized K=4 Multiple-Try fallback
+    uint lid = gl_LocalInvocationIndex;
+    s_rbL[lid] = erptL;
+    s_rbW[lid] = max(erptW, 1e-5);
+    barrier();
+
+    if (activeItem) {
+        uint n1 = lid ^ 1u;
+        uint n2 = lid ^ 2u;
+        uint n3 = lid ^ 4u;
+        float wSum = s_rbW[lid] + 0.25 * (s_rbW[n1] + s_rbW[n2] + s_rbW[n3]);
+        vec3 rbL = (erptL * s_rbW[lid] + 0.25 * (s_rbL[n1] * s_rbW[n1] + s_rbL[n2] * s_rbW[n2] + s_rbL[n3] * s_rbW[n3])) / max(wSum, 1e-5);
+        splatPrimal(int(gid.x), int(gid.y), rbL);
+    }
+}

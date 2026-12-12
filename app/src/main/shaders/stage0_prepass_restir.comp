@@ -1,0 +1,105 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+shared float s_pHat[64];
+shared uint s_seed[64];
+
+void main() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    bool inBounds = (int(gid.x) < params.res && int(gid.y) < params.res);
+    uint pxIdx = inBounds ? uint(int(gid.y) * params.res + int(gid.x)) : 0u;
+
+    uint baseRng = (gid.x * 1973u + gid.y * 9277u + pc.seedOffset * 26699u) | 1u;
+    PathInfo bestInfo;
+    bestInfo.L = vec3(0.0);
+    bestInfo.isSpec = false;
+    float bestPHat = 0.0;
+    uint bestSeed = baseRng;
+    vec4 bestU[4];
+
+    if (inBounds) {
+        if (params.refinePass == 0) {
+            uint b = pxIdx * 4u;
+            accumI[b + 0u] = 0u; accumI[b + 1u] = 0u; accumI[b + 2u] = 0u; accumI[b + 3u] = 0u;
+            accumGx[b + 0u] = 0u; accumGx[b + 1u] = 0u; accumGx[b + 2u] = 0u; accumGx[b + 3u] = 0u;
+            accumGy[b + 0u] = 0u; accumGy[b + 1u] = 0u; accumGy[b + 2u] = 0u; accumGy[b + 3u] = 0u;
+        }
+        int seeds = max(1, min(params.prepassSeeds, 16));
+        for (int s = 0; s < seeds; ++s) {
+            uint candSeed = baseRng ^ uint(s * 7919 + 17);
+            uint r = candSeed;
+            vec4 U[4];
+            for (int k = 0; k < 4; ++k) U[k] = vec4(rand01(r), rand01(r), rand01(r), rand01(r));
+            PathInfo info = tracePathFromU(gid, U, r);
+            float ph = length(info.L);
+            if (ph >= bestPHat) {
+                bestPHat = ph;
+                bestInfo = info;
+                bestSeed = candSeed;
+                bestU = U;
+            }
+        }
+    }
+
+    uint lid = gl_LocalInvocationIndex;
+    s_pHat[lid] = inBounds ? bestPHat : 0.0;
+    s_seed[lid] = bestSeed;
+    barrier();
+
+    if (inBounds && params.restirSpatial != 0) {
+        uint partner = lid ^ 1u;
+        if (s_pHat[partner] > bestPHat * 1.25) {
+            uint r = s_seed[partner];
+            vec4 U[4];
+            for (int k = 0; k < 4; ++k) U[k] = vec4(rand01(r), rand01(r), rand01(r), rand01(r));
+            PathInfo info = tracePathFromU(gid, U, r);
+            float ph = length(info.L);
+            if (ph > bestPHat) {
+                bestPHat = ph;
+                bestInfo = info;
+                bestSeed = s_seed[partner];
+                bestU = U;
+            }
+        }
+    }
+
+    float contrib = inBounds ? bestPHat : 0.0;
+    if (HAS_SUBGROUP_SHUFFLE != 0u) {
+        float waveSum = subgroupAdd(contrib);
+        if (subgroupElect() && waveSum > 0.0) {
+            uint expected = worklists[15];
+            for (int i = 0; i < 16; ++i) {
+                uint next = floatBitsToUint(uintBitsToFloat(expected) + waveSum);
+                uint prev = atomicCompSwap(worklists[15], expected, next);
+                if (prev == expected) break;
+                expected = prev;
+            }
+        }
+    } else if (inBounds && contrib > 0.0) {
+        uint expected = worklists[15];
+        for (int i = 0; i < 16; ++i) {
+            uint next = floatBitsToUint(uintBitsToFloat(expected) + contrib);
+            uint prev = atomicCompSwap(worklists[15], expected, next);
+            if (prev == expected) break;
+            expected = prev;
+        }
+    }
+    if (inBounds) {
+        splatPrimal(int(gid.x), int(gid.y), bestInfo.L * 0.25);
+
+        uint vr = bestSeed ^ 0x517CC1B7u;
+        vec4 V[4];
+        for (int k = 0; k < 4; ++k) {
+            V[k] = normalize(vec4(rand01(vr) - 0.5, rand01(vr) - 0.5, rand01(vr) - 0.5, rand01(vr) - 0.5) + vec4(1e-4));
+        }
+        FBPSState st;
+        packFBPS(st, bestU, V);
+        st.meta = vec4(max(bestPHat, 1e-4), luminance(bestInfo.L), bestInfo.isSpec ? 1.0 : 0.0, 1.0);
+        states[pxIdx] = st;
+        reservoirs[pxIdx].seedAndCount = uvec4(bestSeed, 1u, bestInfo.isSpec ? 1u : 0u, 0u);
+        reservoirs[pxIdx].weightData = vec4(bestPHat, bestPHat, 1.0, 0.0);
+    }
+}
